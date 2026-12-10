@@ -21,6 +21,7 @@ class MainActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     HouseThisApp(
                         repository = app.repository,
+                        tags = app.tags,
                         motion = app.motion,
                         processor = app.processor,
                         modifier = Modifier.safeDrawingPadding(),

@@ -39,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,6 +62,7 @@ import app.housethis.core.capture.Vec3
 import app.housethis.motion.MotionRecorder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -114,6 +116,8 @@ private fun CameraContent(
     }
     var intrinsics by remember { mutableStateOf<CameraIntrinsics?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
+    var namingId by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(lifecycleOwner) {
         var provider: ProcessCameraProvider? = null
@@ -145,6 +149,7 @@ private fun CameraContent(
         val shutterNanos = SystemClock.elapsedRealtimeNanos()
         val rotation = rotationDegrees
         val camera = intrinsics
+        namingId = id
         imageCapture.takePicture(
             ImageCapture.OutputFileOptions.Builder(repository.imageFile(id)).build(),
             ContextCompat.getMainExecutor(context),
@@ -159,6 +164,13 @@ private fun CameraContent(
                 }
             },
         )
+    }
+
+    namingId?.let { id ->
+        ImageNameDialog(defaultName = id) { name ->
+            namingId = null
+            if (name != id) scope.launch { repository.setName(id, name) }
+        }
     }
 
     Box(modifier.fillMaxSize().background(Color.Black)) {

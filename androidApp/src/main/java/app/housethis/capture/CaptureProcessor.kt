@@ -93,7 +93,7 @@ class CaptureProcessor(
                 saveAttributes()
             }
         }
-        repository.save(record)
+        repository.create(record)
         return record
     }
 
@@ -108,7 +108,7 @@ class CaptureProcessor(
             bitmap.recycle()
             FeatureExtractor.extract(gray).scaledTo(record.imageWidth, record.imageHeight)
         }
-        repository.save(record.copy(features = features))
+        repository.update(record.id) { it.copy(features = features) }
     }
 
     companion object {

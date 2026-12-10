@@ -75,7 +75,7 @@ private fun Thumbnail(file: File, record: CaptureRecord, onClick: () -> Unit) {
         bitmap?.let { Image(it, contentDescription = record.id, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
         val f = record.features
         Text(
-            if (f == null) "analyzing" else "${f.lines.size} lines / ${f.junctions.size} jn",
+            record.displayName + "\n" + if (f == null) "analyzing" else "${f.lines.size} lines / ${f.junctions.size} jn",
             style = MaterialTheme.typography.labelSmall,
             color = Color.White,
             modifier = Modifier.align(Alignment.BottomStart).background(Color(0x99000000)).padding(4.dp),
