@@ -1,11 +1,14 @@
 package app.housethis.core.capture
 
+import app.housethis.core.outline.Outline
+import app.housethis.core.outline.OutlinePath
+import app.housethis.core.outline.PathVertex
+import app.housethis.core.vision.Point2
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 
 class CaptureRecordTest {
     @Test
@@ -24,8 +27,12 @@ class CaptureRecordTest {
                 gyroscopeWindow = null, rotation = null, down = Vec3(-1.0, 0.0, 0.0),
             ),
             camera = CameraIntrinsics(focalLengthMm = 4.0, sensorWidthMm = 6.4, sensorHeightMm = 4.8),
-            name = "Kitchen",
-            junctionTags = listOf(JunctionTag("t1", 12.5f, 30f)),
+            name = "global_1",
+            outline = Outline(
+                stroke = listOf(Point2(1f, 2f), Point2(3f, 4f)),
+                radiusPx = 50f,
+                committed = OutlinePath(listOf(PathVertex(1f, 2f, "t1"), PathVertex(3f, 4f))),
+            ),
         )
         val decoded = HouseThisJson.decodeFromString<CaptureRecord>(HouseThisJson.encodeToString(record))
         assertEquals(record, decoded)
@@ -33,34 +40,9 @@ class CaptureRecordTest {
     }
 
     @Test
-    fun schemaV1JsonDecodesWithoutNameOrTags() {
-        val v1 = """{"schemaVersion":1,"id":"IMG_1","imageFile":"IMG_1.jpg","capturedAtEpochMs":1,
-            "device":{"manufacturer":"acme","model":"phone","os":"android 15"},
-            "imageWidth":4000,"imageHeight":3000,"rotationDegrees":0}"""
-        val decoded = HouseThisJson.decodeFromString<CaptureRecord>(v1)
-        assertNull(decoded.name)
-        assertEquals("IMG_1", decoded.displayName)
-        assertEquals(emptyList(), decoded.junctionTags)
-    }
-
-    @Test
-    fun blankOrDefaultNameMeansUnnamed() {
-        val record = minimalRecord()
-        assertNull(record.withName("  ").name)
-        assertNull(record.withName("IMG_1").name)
-        assertEquals("Kitchen", record.withName(" Kitchen ").displayName)
-    }
-
-    @Test
-    fun tagMovesToNewJunctionAndJunctionHoldsOneTag() {
-        val record = minimalRecord()
-            .withJunctionTag("a", 10f, 20f)
-            .withJunctionTag("b", 30f, 40f)
-            .withJunctionTag("a", 50f, 60f)
-            .withJunctionTag("c", 30f, 40f)
-        assertEquals(listOf(JunctionTag("a", 50f, 60f), JunctionTag("c", 30f, 40f)), record.junctionTags)
-        assertEquals("c", record.junctionTagAt(30.2f, 40f)?.tagId)
-        assertEquals(listOf(JunctionTag("a", 50f, 60f)), record.withoutJunctionTagAt(30f, 40f).junctionTags)
+    fun unnamedShowsId() {
+        assertEquals("IMG_1", minimalRecord().displayName)
+        assertEquals("global_2", minimalRecord().copy(name = "global_2").displayName)
     }
 
     private fun minimalRecord() = CaptureRecord(

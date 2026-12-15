@@ -39,7 +39,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,7 +61,6 @@ import app.housethis.core.capture.Vec3
 import app.housethis.motion.MotionRecorder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -74,6 +72,7 @@ fun CameraScreen(
     motion: MotionRecorder,
     processor: CaptureProcessor,
     onOpenGallery: () -> Unit,
+    onCaptured: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -84,7 +83,7 @@ fun CameraScreen(
     LaunchedEffect(Unit) { if (!granted) launcher.launch(Manifest.permission.CAMERA) }
 
     if (granted) {
-        CameraContent(repository, motion, processor, onOpenGallery, modifier)
+        CameraContent(repository, motion, processor, onOpenGallery, onCaptured, modifier)
     } else {
         Column(
             modifier.fillMaxSize().padding(24.dp),
@@ -106,6 +105,7 @@ private fun CameraContent(
     motion: MotionRecorder,
     processor: CaptureProcessor,
     onOpenGallery: () -> Unit,
+    onCaptured: (String) -> Unit,
     modifier: Modifier,
 ) {
     val context = LocalContext.current
@@ -116,8 +116,7 @@ private fun CameraContent(
     }
     var intrinsics by remember { mutableStateOf<CameraIntrinsics?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
-    var namingId by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
+    var capturing by remember { mutableStateOf(false) }
 
     LaunchedEffect(lifecycleOwner) {
         var provider: ProcessCameraProvider? = null
@@ -145,32 +144,28 @@ private fun CameraContent(
     val lastError by processor.lastError.collectAsStateWithLifecycle()
 
     fun capture() {
+        if (capturing) return
+        capturing = true
         val id = repository.newCaptureId()
         val shutterNanos = SystemClock.elapsedRealtimeNanos()
         val rotation = rotationDegrees
         val camera = intrinsics
-        namingId = id
         imageCapture.takePicture(
             ImageCapture.OutputFileOptions.Builder(repository.imageFile(id)).build(),
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                    status = "Saved $id"
+                    capturing = false
                     processor.submit(id, shutterNanos, rotation, camera)
+                    onCaptured(id)
                 }
 
                 override fun onError(exception: ImageCaptureException) {
+                    capturing = false
                     status = "Capture failed: ${exception.message}"
                 }
             },
         )
-    }
-
-    namingId?.let { id ->
-        ImageNameDialog(defaultName = id) { name ->
-            namingId = null
-            if (name != id) scope.launch { repository.setName(id, name) }
-        }
     }
 
     Box(modifier.fillMaxSize().background(Color.Black)) {

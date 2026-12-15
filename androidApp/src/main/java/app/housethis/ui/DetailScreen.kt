@@ -2,6 +2,8 @@ package app.housethis.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -23,12 +26,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -44,9 +47,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -60,60 +67,69 @@ import app.housethis.capture.CaptureRepository
 import app.housethis.capture.TagRepository
 import app.housethis.core.capture.CaptureRecord
 import app.housethis.core.capture.LineOrientation
+import app.housethis.core.outline.CandidateLine
+import app.housethis.core.outline.OutlinePath
+import app.housethis.core.outline.StrokeStraightener
 import app.housethis.core.tagging.GLOBAL_SCOPE
 import app.housethis.core.tagging.Tag
-import app.housethis.core.vision.JunctionKind
-import app.housethis.core.vision.Point2
-import kotlin.math.hypot
-import kotlin.math.min
-import kotlin.math.roundToInt
+import app.housethis.core.vision.ImageFeatures
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.min
+import kotlin.math.roundToInt
 
 private val PlumbColor = Color(0xFF00E5FF)
 private val LevelColor = Color(0xFFFFEB3B)
 private val OtherLineColor = Color(0xFFFF4081)
-private val CornerColor = Color(0xFF76FF03)
-private val LJunctionColor = Color(0xFFFF1744)
-private val TJunctionColor = Color(0xFFFF9100)
+private val PathColors = listOf(Color(0xFF00E676), Color(0xFFFF5252), Color(0xFF448AFF), Color(0xFFFFD740))
+private val EditColor = Color(0xFF00E676)
+private val SelectedPieceColor = Color(0xFFFFD740)
 private val TagColor = Color(0xFFE040FB)
-private val TapRadius = 24.dp
+private val TouchRadius = 28.dp
 
-private data class OverlayToggles(val lines: Boolean = true, val corners: Boolean = false, val junctions: Boolean = true)
-
+/** Path review for one capture: pick a candidate path, edit it, commit, tag its corners. */
 @Composable
 fun DetailScreen(
     id: String,
     repository: CaptureRepository,
     tags: TagRepository,
     processor: CaptureProcessor,
-    minLengthFraction: Float,
-    onMinLengthFractionChange: (Float) -> Unit,
     onBack: () -> Unit,
+    onOutline: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val records by repository.records.collectAsStateWithLifecycle()
     val library by tags.library.collectAsStateWithLifecycle()
     val record = records.firstOrNull { it.id == id }
     val scope = rememberCoroutineScope()
-    var toggles by remember { mutableStateOf(OverlayToggles()) }
-    var selected by remember(id) { mutableStateOf<Point2?>(null) }
+    var draft by remember(id) { mutableStateOf<OutlinePath?>(null) }
+    var selection by remember(id) { mutableStateOf<EditSelection?>(null) }
+    var selectedCandidate by remember(id) { mutableIntStateOf(0) }
+    var tagVertex by remember(id) { mutableStateOf<Int?>(null) }
+    var showLines by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
 
     Column(modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("Back") }
             Text(record?.displayName ?: id, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-            if (record != null) {
-                TextButton(onClick = { scope.launch { repository.delete(record); onBack() } }) { Text("Delete") }
-            }
+            if (record != null) TextButton(onClick = { confirmDelete = true }) { Text("Delete") }
         }
         if (record == null) {
             Text("Capture not found.", Modifier.padding(16.dp))
             return@Column
         }
+        val outline = record.outline
+        val candidates = outline?.candidates.orEmpty()
+        val committed = outline?.committed
+        val shown = when {
+            draft != null -> Overlay.Editing(draft!!, selection)
+            committed != null -> Overlay.Committed(committed)
+            candidates.isNotEmpty() -> Overlay.Candidates(candidates, selectedCandidate.coerceIn(candidates.indices))
+            else -> Overlay.None
+        }
 
-        val minLength = record.features?.let { minLengthFraction * it.maxDimension } ?: 0f
         val file = repository.imageFile(record)
         val bitmap by produceState<ImageBitmap?>(null, file) {
             value = withContext(Dispatchers.IO) { Bitmaps.decodeUpright(file, 2048)?.asImageBitmap() }
@@ -123,121 +139,226 @@ fun DetailScreen(
             if (image == null) {
                 CircularProgressIndicator()
             } else {
-                FeatureOverlayImage(
+                OutlineOverlayImage(
                     bitmap = image,
                     record = record,
-                    toggles = toggles,
-                    minLength = minLength,
+                    overlay = shown,
+                    showLines = showLines,
                     tagNames = library.tags.associate { it.id to it.name },
-                    selected = selected,
-                    onTargetTap = { selected = it },
+                    onTap = { p, tolerance ->
+                        when (shown) {
+                            is Overlay.Candidates -> candidates.indices
+                                .filter { candidates[it].nearestPiece(p.x, p.y, tolerance) != null }
+                                .firstOrNull()?.let { selectedCandidate = it }
+                            is Overlay.Committed -> committed?.nearestVertex(p.x, p.y, tolerance)?.let { tagVertex = it }
+                            is Overlay.Editing -> selection = null
+                            Overlay.None -> Unit
+                        }
+                    },
+                    onEdit = { draft = it },
+                    onSelect = { selection = it },
                 )
             }
         }
 
-        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(toggles.lines, { toggles = toggles.copy(lines = !toggles.lines) }, { Text("Lines") })
-            FilterChip(toggles.junctions, { toggles = toggles.copy(junctions = !toggles.junctions) }, { Text("Junctions") })
-            FilterChip(toggles.corners, { toggles = toggles.copy(corners = !toggles.corners) }, { Text("Corners") })
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = { processor.reanalyze(record) }) { Text("Re-analyze") }
+        draft?.let { path ->
+            EditTools(
+                path = path,
+                selection = selection,
+                lines = outline?.lines.orEmpty(),
+                onChange = { edited, newSelection -> draft = edited; selection = newSelection },
+            )
         }
-        record.features?.let { f ->
-            Text(
-                "Min length %d%% (%d px): %d/%d lines, %d/%d junctions".format(
-                    (minLengthFraction * 100).roundToInt(), minLength.roundToInt(),
-                    f.linesAtLeast(minLength).size, f.lines.size, f.junctionsAtLeast(minLength).size, f.junctions.size,
-                ),
-                style = MaterialTheme.typography.labelMedium,
-                modifier = Modifier.padding(horizontal = 12.dp),
-            )
-            Slider(
-                value = minLengthFraction,
-                onValueChange = onMinLengthFractionChange,
-                valueRange = 0f..1f,
-                modifier = Modifier.padding(horizontal = 12.dp),
-            )
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            when {
+                draft != null -> {
+                    TextButton(onClick = { draft = null; selection = null }) { Text("Cancel") }
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = {
+                        val path = draft ?: return@Button
+                        draft = null
+                        selection = null
+                        scope.launch { repository.update(id) { r -> r.copy(outline = r.outline?.copy(committed = path)) } }
+                    }) { Text("Commit") }
+                }
+                outline == null -> {
+                    Text("No outline yet.", Modifier.weight(1f))
+                    Button(onClick = onOutline) { Text("Draw outline") }
+                }
+                outline.candidates == null -> {
+                    CircularProgressIndicator(Modifier.size(20.dp))
+                    Text("Finding edges...", Modifier.weight(1f))
+                    TextButton(onClick = onOutline) { Text("Redraw") }
+                }
+                committed != null -> {
+                    TextButton(onClick = { draft = committed }) { Text("Edit path") }
+                    TextButton(onClick = onOutline) { Text("Redraw") }
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = {
+                        scope.launch {
+                            var path: OutlinePath = committed
+                            for (i in path.vertices.indices) {
+                                if (path.vertices[i].tagId == null) path = path.withTag(i, tags.createAuto(GLOBAL_SCOPE).id)
+                            }
+                            repository.update(id) { r -> r.copy(outline = r.outline?.copy(committed = path)) }
+                            onBack()
+                        }
+                    }) { Text("Done") }
+                }
+                candidates.isEmpty() -> {
+                    Text("No edge path found.", Modifier.weight(1f))
+                    Button(onClick = onOutline) { Text("Redraw") }
+                }
+                else -> {
+                    val sel = selectedCandidate.coerceIn(candidates.indices)
+                    TextButton(onClick = { selectedCandidate = (sel + 1) % candidates.size }) {
+                        Text("Path ${sel + 1}/${candidates.size}", color = PathColors[sel % PathColors.size])
+                    }
+                    TextButton(onClick = onOutline) { Text("Redraw") }
+                    Spacer(Modifier.weight(1f))
+                    Button(onClick = { draft = candidates[sel] }) { Text("Use") }
+                }
+            }
         }
         Text(
-            "lines: cyan plumb, yellow level, pink other | junctions: red L, orange T | corners: green | tags: purple. " +
-                "Tap a junction to tag it.",
+            hint(shown),
             style = MaterialTheme.typography.labelSmall,
             modifier = Modifier.padding(horizontal = 12.dp),
         )
-        Column(Modifier.fillMaxWidth().heightIn(max = 160.dp).verticalScroll(rememberScrollState()).padding(12.dp)) {
-            if (record.features == null) {
-                Button(onClick = { processor.reanalyze(record) }) { Text("Analyze") }
-            }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            FilterChip(showLines, { showLines = !showLines }, { Text("Lines") })
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { processor.reanalyze(record) }) { Text("Re-analyze") }
+        }
+        Column(Modifier.fillMaxWidth().heightIn(max = 120.dp).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
             Text(describe(record), style = MaterialTheme.typography.bodySmall)
         }
     }
 
-    val target = selected
-    if (target != null && record != null) {
-        TagJunctionDialog(
-            tags = library.inScope(GLOBAL_SCOPE),
-            currentTagId = record.junctionTagAt(target.x, target.y)?.tagId,
-            otherImageCount = { tagId -> records.count { r -> r.id != id && r.junctionTags.any { it.tagId == tagId } } },
-            onPick = { tag ->
-                selected = null
-                scope.launch { repository.update(id) { it.withJunctionTag(tag.id, target.x, target.y) } }
-            },
+    val vertex = tagVertex
+    val committed = record?.outline?.committed
+    if (vertex != null && committed != null && vertex in committed.vertices.indices) {
+        val previousTagIds = records.firstOrNull { it.capturedAtEpochMs < record.capturedAtEpochMs }
+            ?.outline?.committed?.vertices?.mapNotNull { it.tagId }.orEmpty().toSet()
+        val scoped = library.inScope(GLOBAL_SCOPE)
+        TagVertexDialog(
+            tags = scoped.filter { it.id in previousTagIds } + scoped.filterNot { it.id in previousTagIds }.reversed(),
+            previousTagIds = previousTagIds,
+            currentTagId = committed.vertices[vertex].tagId,
+            onPick = { tag -> tagVertex = null; scope.launch { setVertexTag(repository, id, vertex, tag.id) } },
             onCreate = { name ->
-                selected = null
+                tagVertex = null
                 scope.launch {
-                    val tag = tags.obtain(name, GLOBAL_SCOPE)
-                    repository.update(id) { it.withJunctionTag(tag.id, target.x, target.y) }
+                    val tag = if (name.isBlank()) tags.createAuto(GLOBAL_SCOPE) else tags.obtain(name, GLOBAL_SCOPE)
+                    setVertexTag(repository, id, vertex, tag.id)
                 }
             },
-            onRemove = {
-                selected = null
-                scope.launch { repository.update(id) { it.withoutJunctionTagAt(target.x, target.y) } }
+            onRemove = { tagVertex = null; scope.launch { setVertexTag(repository, id, vertex, null) } },
+            onDismiss = { tagVertex = null },
+        )
+    }
+
+    if (confirmDelete && record != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete ${record.displayName}?") },
+            text = { Text("The photo and its data are removed from the phone. This cannot be undone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    scope.launch { repository.delete(listOf(record)); onBack() }
+                }) { Text("Delete") }
             },
-            onDismiss = { selected = null },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
         )
     }
 }
 
-/** Maps between full-res image pixels and screen: image fitted into the view, then zoomed about (0, 0) and panned. */
-private class ImageViewport(viewWidth: Float, viewHeight: Float, imageWidth: Int, imageHeight: Int, val zoom: Float, val pan: Offset) {
-    val fit = min(viewWidth / imageWidth, viewHeight / imageHeight)
-    val origin = Offset((viewWidth - imageWidth * fit) / 2, (viewHeight - imageHeight * fit) / 2)
+private suspend fun setVertexTag(repository: CaptureRepository, id: String, vertex: Int, tagId: String?) {
+    repository.update(id) { r ->
+        val outline = r.outline ?: return@update r
+        val path = outline.committed ?: return@update r
+        r.copy(outline = outline.copy(committed = path.withTag(vertex, tagId)))
+    }
+}
 
-    fun toLayout(x: Float, y: Float) = Offset(origin.x + x * fit, origin.y + y * fit)
-
-    fun toScreen(x: Float, y: Float) = pan + toLayout(x, y) * zoom
-
-    fun toImage(screen: Offset): Offset = ((screen - pan) / zoom - origin) / fit
+private sealed interface EditSelection {
+    /** (x, y) = where the piece was touched; "+ Point" inserts there. */
+    data class Piece(val index: Int, val x: Float, val y: Float) : EditSelection
+    data class Vertex(val index: Int) : EditSelection
 }
 
 @Composable
-private fun FeatureOverlayImage(
+private fun EditTools(
+    path: OutlinePath,
+    selection: EditSelection?,
+    lines: List<CandidateLine>,
+    onChange: (OutlinePath, EditSelection?) -> Unit,
+) {
+    val piece = selection as? EditSelection.Piece
+    val vertex = selection as? EditSelection.Vertex
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        TextButton(enabled = piece != null, onClick = {
+            path.withPieceOnNextParallel(piece!!.index, lines, positive = false)?.let { onChange(it, piece) }
+        }) { Text("<") }
+        TextButton(enabled = piece != null, onClick = {
+            path.withPieceOnNextParallel(piece!!.index, lines, positive = true)?.let { onChange(it, piece) }
+        }) { Text(">") }
+        Spacer(Modifier.weight(1f))
+        TextButton(enabled = piece != null, onClick = {
+            onChange(path.withVertexInserted(piece!!.index, piece.x, piece.y), EditSelection.Vertex(piece.index + 1))
+        }) { Text("+ Point") }
+        TextButton(enabled = vertex != null && path.vertices.size > 2, onClick = {
+            path.withVertexRemoved(vertex!!.index)?.let { onChange(it, null) }
+        }) { Text("- Point") }
+    }
+}
+
+private sealed interface Overlay {
+    data object None : Overlay
+    data class Candidates(val paths: List<OutlinePath>, val selected: Int) : Overlay
+    data class Editing(val path: OutlinePath, val selection: EditSelection?) : Overlay
+    data class Committed(val path: OutlinePath) : Overlay
+}
+
+private fun hint(overlay: Overlay) = when (overlay) {
+    Overlay.None -> "Draw an outline: one swipe along the wireframe edge."
+    is Overlay.Candidates -> "Tap a path (or the Path button) to pick it, then Use to edit."
+    is Overlay.Editing -> "Drag a point or a line. Tap a line: < > jumps to the next parallel edge, + Point splits it there. " +
+        "Tap a point: - Point removes it."
+    is Overlay.Committed -> "Tap a corner to link it to an existing tag. Done gives the rest new tags."
+}
+
+@Composable
+private fun OutlineOverlayImage(
     bitmap: ImageBitmap,
     record: CaptureRecord,
-    toggles: OverlayToggles,
-    minLength: Float,
+    overlay: Overlay,
+    showLines: Boolean,
     tagNames: Map<String, String>,
-    selected: Point2?,
-    onTargetTap: (Point2) -> Unit,
+    onTap: (Offset, Float) -> Unit,
+    onEdit: (OutlinePath) -> Unit,
+    onSelect: (EditSelection) -> Unit,
 ) {
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     val attitude = record.attitude
     val features = record.features
-    val lines = remember(features, minLength) { features?.linesAtLeast(minLength).orEmpty() }
-    val junctions = remember(features, minLength) { features?.junctionsAtLeast(minLength).orEmpty() }
+    val lines = remember(features) {
+        features?.linesAtLeast(ImageFeatures.DEFAULT_MIN_LENGTH_FRACTION * features.maxDimension).orEmpty()
+    }
     val textMeasurer = rememberTextMeasurer()
     val labelStyle = MaterialTheme.typography.labelSmall.copy(color = Color.White)
+    val currentOverlay by rememberUpdatedState(overlay)
+    val currentOnTap by rememberUpdatedState(onTap)
+    val currentOnEdit by rememberUpdatedState(onEdit)
+    val currentOnSelect by rememberUpdatedState(onSelect)
 
-    val onTap by rememberUpdatedState { tap: Offset, view: ImageViewport, radiusPx: Float ->
-        val p = view.toImage(tap)
-        val maxDistance = radiusPx / (view.zoom * view.fit)
-        val tagged = record.junctionTags.map { Point2(it.x, it.y) }
-        val candidates = tagged + if (toggles.junctions) junctions.map { Point2(it.x, it.y) } else emptyList()
-        candidates.filter { hypot(it.x - p.x, it.y - p.y) <= maxDistance }
-            .minByOrNull { hypot(it.x - p.x, it.y - p.y) }
-            ?.let(onTargetTap)
-    }
+    fun viewport(width: Int, height: Int) = ImageViewport(width.toFloat(), height.toFloat(), record.imageWidth, record.imageHeight, zoom, pan)
 
     Box(
         Modifier.fillMaxSize()
@@ -255,8 +376,40 @@ private fun FeatureOverlayImage(
             }
             .pointerInput(record.imageWidth, record.imageHeight) {
                 detectTapGestures { tap ->
-                    val view = ImageViewport(size.width.toFloat(), size.height.toFloat(), record.imageWidth, record.imageHeight, zoom, pan)
-                    onTap(tap, view, TapRadius.toPx())
+                    val view = viewport(size.width, size.height)
+                    currentOnTap(view.toImage(tap), TouchRadius.toPx() / view.pixelScale)
+                }
+            }
+            .pointerInput(record.imageWidth, record.imageHeight) {
+                awaitEachGesture {
+                    val down = awaitFirstDown()
+                    val editing = currentOverlay as? Overlay.Editing ?: return@awaitEachGesture
+                    val view = viewport(size.width, size.height)
+                    val start = view.toImage(down.position)
+                    val tolerance = TouchRadius.toPx() / view.pixelScale
+                    var path = editing.path
+                    val vertex = path.nearestVertex(start.x, start.y, tolerance)
+                    val piece = if (vertex == null) path.nearestPiece(start.x, start.y, tolerance) else null
+                    if (vertex == null && piece == null) return@awaitEachGesture
+                    down.consume()
+                    currentOnSelect(
+                        if (vertex != null) EditSelection.Vertex(vertex) else EditSelection.Piece(piece!!, start.x, start.y),
+                    )
+                    var total = Offset.Zero
+                    while (true) {
+                        val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) break
+                        val delta = change.positionChange() / view.pixelScale
+                        change.consume()
+                        if (delta == Offset.Zero) continue
+                        total += delta
+                        path = if (vertex != null) {
+                            path.withVertexMoved(vertex, start.x + total.x, start.y + total.y)
+                        } else {
+                            path.withPieceShifted(piece!!, delta.x, delta.y)
+                        }
+                        currentOnEdit(path)
+                    }
                 }
             },
     ) {
@@ -269,59 +422,85 @@ private fun FeatureOverlayImage(
                 translationY = pan.y
             },
         ) {
-            val view = ImageViewport(size.width, size.height, record.imageWidth, record.imageHeight, 1f, Offset.Zero)
+            val view = ImageViewport(size.width, size.height, record.imageWidth, record.imageHeight)
             drawImage(
                 bitmap,
                 dstOffset = IntOffset(view.origin.x.roundToInt(), view.origin.y.roundToInt()),
                 dstSize = IntSize((record.imageWidth * view.fit).roundToInt(), (record.imageHeight * view.fit).roundToInt()),
             )
-            if (features == null) return@Canvas
-            val stroke = 2.dp.toPx() / zoom
-
-            if (toggles.lines) {
-                for (line in lines) {
-                    val color = when (attitude?.classify(line)) {
-                        LineOrientation.PLUMB -> PlumbColor
-                        LineOrientation.LEVEL -> LevelColor
-                        else -> OtherLineColor
-                    }
-                    drawLine(color, view.toLayout(line.x1, line.y1), view.toLayout(line.x2, line.y2), strokeWidth = stroke)
+            if (!showLines) return@Canvas
+            val stroke = 1.5.dp.toPx() / zoom
+            for (line in lines) {
+                val color = when (attitude?.classify(line)) {
+                    LineOrientation.PLUMB -> PlumbColor
+                    LineOrientation.LEVEL -> LevelColor
+                    else -> OtherLineColor
                 }
-            }
-            if (toggles.corners) {
-                for (c in features.corners) drawCircle(CornerColor, radius = 2.5f * stroke, center = view.toLayout(c.x, c.y))
-            }
-            if (toggles.junctions) {
-                for (j in junctions) {
-                    val color = if (j.kind == JunctionKind.L) LJunctionColor else TJunctionColor
-                    drawCircle(color, radius = 5f * stroke, center = view.toLayout(j.x, j.y), style = Stroke(stroke))
-                }
+                drawLine(color, view.toLayout(line.x1, line.y1), view.toLayout(line.x2, line.y2), strokeWidth = stroke)
             }
         }
         Canvas(Modifier.fillMaxSize()) {
             val view = ImageViewport(size.width, size.height, record.imageWidth, record.imageHeight, zoom, pan)
-            val radius = 5.dp.toPx()
-            for (tag in record.junctionTags) {
-                val center = view.toScreen(tag.x, tag.y)
-                drawCircle(TagColor, radius = radius, center = center)
-                drawCircle(Color.White, radius = radius, center = center, style = Stroke(1.5.dp.toPx()))
-                val label = textMeasurer.measure(tagNames[tag.tagId] ?: "?", labelStyle)
-                val topLeft = center + Offset(radius + 2.dp.toPx(), -label.size.height / 2f)
-                drawRect(Color(0x99000000), topLeft, Size(label.size.width.toFloat(), label.size.height.toFloat()))
-                drawText(label, topLeft = topLeft)
-            }
-            selected?.let {
-                drawCircle(Color.White, radius = 2.5f * radius, center = view.toScreen(it.x, it.y), style = Stroke(2.dp.toPx()))
+            when (overlay) {
+                Overlay.None -> Unit
+                is Overlay.Candidates -> {
+                    record.outline?.let { StrokeStraightener.straighten(it.stroke, it.radiusPx) }?.let { s ->
+                        for (k in 0 until s.size - 1) {
+                            drawLine(Color.White.copy(alpha = 0.4f), view.toScreen(s[k].x, s[k].y), view.toScreen(s[k + 1].x, s[k + 1].y), 1.dp.toPx())
+                        }
+                    }
+                    overlay.paths.forEachIndexed { i, p ->
+                        if (i != overlay.selected) drawPath(p, view, PathColors[i % PathColors.size].copy(alpha = 0.6f), 1.5.dp.toPx())
+                    }
+                    drawPath(overlay.paths[overlay.selected], view, PathColors[overlay.selected % PathColors.size], 3.dp.toPx())
+                }
+                is Overlay.Editing -> {
+                    val sel = overlay.selection
+                    drawPath(overlay.path, view, EditColor, 2.dp.toPx(), highlight = (sel as? EditSelection.Piece)?.index)
+                    overlay.path.vertices.forEachIndexed { i, v ->
+                        val center = view.toScreen(v.x, v.y)
+                        if (sel is EditSelection.Vertex && sel.index == i) drawCircle(SelectedPieceColor, radius = 7.dp.toPx(), center = center)
+                        drawCircle(Color.White, radius = 7.dp.toPx(), center = center, style = Stroke(2.dp.toPx()))
+                    }
+                    if (sel is EditSelection.Piece) {
+                        drawCircle(SelectedPieceColor, radius = 4.dp.toPx(), center = view.toScreen(sel.x, sel.y))
+                    }
+                }
+                is Overlay.Committed -> {
+                    drawPath(overlay.path, view, EditColor, 2.dp.toPx())
+                    for (v in overlay.path.vertices) {
+                        drawTagMarker(textMeasurer, labelStyle, view.toScreen(v.x, v.y), v.tagId?.let { tagNames[it] ?: "?" } ?: "+")
+                    }
+                }
             }
         }
     }
 }
 
+private fun DrawScope.drawPath(path: OutlinePath, view: ImageViewport, color: Color, width: Float, highlight: Int? = null) {
+    for (k in 0 until path.vertices.size - 1) {
+        val a = path.vertices[k]
+        val b = path.vertices[k + 1]
+        val c = if (k == highlight) SelectedPieceColor else color
+        drawLine(c, view.toScreen(a.x, a.y), view.toScreen(b.x, b.y), if (k == highlight) width * 1.8f else width)
+    }
+}
+
+private fun DrawScope.drawTagMarker(textMeasurer: TextMeasurer, style: TextStyle, center: Offset, label: String) {
+    val radius = 6.dp.toPx()
+    drawCircle(TagColor, radius = radius, center = center)
+    drawCircle(Color.White, radius = radius, center = center, style = Stroke(1.5.dp.toPx()))
+    val text = textMeasurer.measure(label, style)
+    val topLeft = center + Offset(radius + 2.dp.toPx(), -text.size.height / 2f)
+    drawRect(Color(0x99000000), topLeft, Size(text.size.width.toFloat(), text.size.height.toFloat()))
+    drawText(text, topLeft = topLeft)
+}
+
 @Composable
-private fun TagJunctionDialog(
+private fun TagVertexDialog(
     tags: List<Tag>,
+    previousTagIds: Set<String>,
     currentTagId: String?,
-    otherImageCount: (String) -> Int,
     onPick: (Tag) -> Unit,
     onCreate: (String) -> Unit,
     onRemove: () -> Unit,
@@ -330,25 +509,24 @@ private fun TagJunctionDialog(
     var newName by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Tag junction") },
+        title = { Text("Tag corner") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = newName,
                         onValueChange = { newName = it },
-                        placeholder = { Text("New tag") },
+                        placeholder = { Text("New tag (blank = auto)") },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
-                    TextButton(onClick = { onCreate(newName) }, enabled = newName.isNotBlank()) { Text("Add") }
+                    TextButton(onClick = { onCreate(newName) }) { Text("New") }
                 }
                 if (tags.isEmpty()) Text("No tags yet.", style = MaterialTheme.typography.bodySmall)
                 LazyColumn(Modifier.heightIn(max = 280.dp)) {
                     items(tags, key = { it.id }) { tag ->
-                        val count = otherImageCount(tag.id)
                         Text(
-                            "${tag.name}  ($count other image${if (count == 1) "" else "s"})",
+                            tag.name + if (tag.id in previousTagIds) "  (previous image)" else "",
                             fontWeight = if (tag.id == currentTagId) FontWeight.Bold else FontWeight.Normal,
                             modifier = Modifier.fillMaxWidth().clickable { onPick(tag) }.padding(vertical = 10.dp),
                         )
@@ -361,35 +539,21 @@ private fun TagJunctionDialog(
     )
 }
 
-/** Pan for one axis: image centered when it fits the viewport, otherwise its edges never leave the viewport edges. */
-private fun clampPanAxis(pan: Float, zoom: Float, imageExtent: Float, viewport: Float): Float {
-    val imageStart = (viewport - imageExtent) / 2 * zoom
-    val imageEnd = imageStart + imageExtent * zoom
-    return if (imageEnd - imageStart <= viewport) {
-        (viewport - imageStart - imageEnd) / 2
-    } else {
-        pan.coerceIn(viewport - imageEnd, -imageStart)
-    }
-}
-
 private fun describe(r: CaptureRecord): String = buildString {
     appendLine("image ${r.imageWidth}x${r.imageHeight}, rotation ${r.rotationDegrees} deg")
     r.pitchDeg?.let { appendLine("pitch %+.2f deg, roll %+.2f deg".format(it, r.rollDeg ?: 0.0)) }
     r.motion?.let { m ->
         appendLine("down (device) %.3f, %.3f, %.3f".format(m.down.x, m.down.y, m.down.z))
         m.accelerometerWindow?.let {
-            appendLine("accel mean %.2f, %.2f, %.2f m/s2 (n=%d)".format(it.mean.x, it.mean.y, it.mean.z, it.samples))
-            appendLine("accel std %.3f, %.3f, %.3f".format(it.stdDev.x, it.stdDev.y, it.stdDev.z))
-        }
-        m.gyroscopeWindow?.let {
-            appendLine("gyro std %.4f, %.4f, %.4f rad/s".format(it.stdDev.x, it.stdDev.y, it.stdDev.z))
+            appendLine("accel std %.3f, %.3f, %.3f (n=%d)".format(it.stdDev.x, it.stdDev.y, it.stdDev.z, it.samples))
         }
     } ?: appendLine("no motion stamp")
     r.focalLengthPx?.let { f ->
         appendLine("focal %.0f px, hfov %.1f deg".format(f, r.camera?.horizontalFovDeg(r.imageWidth, r.imageHeight) ?: 0.0))
     }
-    r.features?.let { f ->
-        appendLine("${f.lines.size} lines, ${f.junctions.size} junctions, ${f.corners.size} corners (${f.elapsedMs} ms)")
+    r.features?.let { appendLine("${it.lines.size} lines (${it.elapsedMs} ms)") }
+    r.outline?.let { o ->
+        appendLine("outline: ${o.candidates?.size ?: "?"} paths, ${o.lines.size} candidate lines (${o.analysisMs} ms)")
     }
     appendLine("id ${r.id}")
     append("${r.device.manufacturer} ${r.device.model}, ${r.device.os}")

@@ -1,9 +1,9 @@
 package app.housethis.core.capture
 
+import app.housethis.core.outline.Outline
 import app.housethis.core.vision.ImageFeatures
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlin.math.abs
 import kotlin.math.max
 
 @Serializable
@@ -57,36 +57,16 @@ data class CaptureRecord(
     val pitchDeg: Double? = motion?.let { Attitude(it.down, rotationDegrees).pitchDeg },
     val rollDeg: Double? = motion?.let { Attitude(it.down, rotationDegrees).rollDeg },
     val features: ImageFeatures? = null,
-    /** User-given name; null = default (the id). Files stay keyed by id. */
+    /** Auto-assigned `<scope>_<order>` (see [ImageNaming]); null = unnamed, shown as id. Files stay keyed by id. */
     val name: String? = null,
-    val junctionTags: List<JunctionTag> = emptyList(),
+    val outline: Outline? = null,
 ) {
     val attitude: Attitude? get() = motion?.let { Attitude(it.down, rotationDegrees) }
 
     val displayName: String get() = name ?: id
 
-    fun withName(newName: String): CaptureRecord = copy(name = newName.trim().takeIf { it.isNotEmpty() && it != id })
-
-    fun junctionTagAt(x: Float, y: Float): JunctionTag? = junctionTags.firstOrNull { it.isAt(x, y) }
-
-    /** A tag marks at most one junction per image and a junction holds at most one tag. */
-    fun withJunctionTag(tagId: String, x: Float, y: Float): CaptureRecord =
-        copy(junctionTags = junctionTags.filterNot { it.tagId == tagId || it.isAt(x, y) } + JunctionTag(tagId, x, y))
-
-    fun withoutJunctionTagAt(x: Float, y: Float): CaptureRecord = copy(junctionTags = junctionTags.filterNot { it.isAt(x, y) })
-
     companion object {
-        const val SCHEMA_VERSION = 2
-    }
-}
-
-/** Tag pinned to a junction position (full-res upright pixels), not an index: survives re-analysis. */
-@Serializable
-data class JunctionTag(val tagId: String, val x: Float, val y: Float) {
-    fun isAt(px: Float, py: Float): Boolean = abs(x - px) <= SAME_POINT_PX && abs(y - py) <= SAME_POINT_PX
-
-    companion object {
-        const val SAME_POINT_PX = 0.5f
+        const val SCHEMA_VERSION = 3
     }
 }
 

@@ -13,6 +13,14 @@ class TagLibraryTest {
         .withTag(Tag("2", "Door top", scope = "kitchen"))
 
     @Test
+    fun autoNamesContinueFromLargestInScope() {
+        assertEquals("P1", library.nextAutoName(GLOBAL_SCOPE))
+        val more = library.withTag(Tag("3", "P4")).withTag(Tag("4", "P2")).withTag(Tag("5", "P9", scope = "kitchen"))
+        assertEquals("P5", more.nextAutoName(GLOBAL_SCOPE))
+        assertEquals("P10", more.nextAutoName("kitchen"))
+    }
+
+    @Test
     fun findsByNameIgnoringCaseAndWhitespaceWithinScope() {
         assertEquals("1", library.findByName(" ne CORNER ", GLOBAL_SCOPE)?.id)
         assertNull(library.findByName("Door top", GLOBAL_SCOPE))

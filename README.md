@@ -1,9 +1,9 @@
 # HouseThis
 
-Phone app: photograph rooms/exterior, stamp each photo with motion-sensor data, detect straight lines + corners.
+Phone app: photograph rooms/exterior, stamp each photo with motion-sensor data, outline wireframe edges with one swipe.
 End goal: dimensioned wireframe of a house from photos + a couple reference measurements.
 
-Status: Android capture, feature detection, image naming + junction tagging; in device testing. iOS not started.
+Status: Android capture, swipe outline -> edge paths -> edit -> corner tagging; in device testing. iOS not started.
 Design decisions + open questions: `docs/decisions.md`.
 
 ## Layout
@@ -13,11 +13,12 @@ Kotlin Multiplatform. Shared logic in pure Kotlin, native UI/camera/sensors per 
 ```
 shared/        KMP library (targets: android, jvm, iosArm64, iosSimulatorArm64)
   commonMain/  app.housethis.core
-    vision/    GrayImage, filters, LineSegmentDetector (LSD), CornerDetector (Shi-Tomasi),
-               JunctionDetector (L/T line junctions), FeatureExtractor
-    capture/   CaptureRecord + MotionStamp + CameraIntrinsics (JSON model), Attitude (gravity -> image)
+    vision/    GrayImage, filters, LineSegmentDetector (LSD), FeatureExtractor
+    outline/   Outline model + path editing, VerticalVanishingPoint, OutlineAnalyzer (swipe -> edge paths)
+    capture/   CaptureRecord + MotionStamp + CameraIntrinsics (JSON model), Attitude (gravity -> image), ImageNaming
     tagging/   Tag + TagLibrary (junction tags shared across images)
   commonTest/  runs on JVM: ./gradlew :shared:jvmTest
+  jvmMain/     debug/OutlineDebug: re-run outline analysis on pulled captures (see Debugging)
 androidApp/    Compose + CameraX + SensorManager
 iosApp/        (future) SwiftUI + AVFoundation + CoreMotion, links shared as HouseThisCore.framework
 ```
@@ -45,17 +46,39 @@ iOS framework targets only build on macOS (`./gradlew :shared:linkDebugFramework
 
 - Camera screen: preview, live pitch/roll readout, horizon line (green within 1 deg of level), shutter.
   UI is portrait-locked; capture rotation follows physical orientation (landscape shots come out upright).
-  After shutter: "Image Name" dialog, default (id) as grey placeholder; OK/dismiss keeps default, typing replaces it.
-- Captures screen: thumbnails with name + line/junction counts.
-- Detail screen: photo with overlay. Pinch zoom anchored at fingers, pan clamped to image.
-  Lines colored by gravity: cyan plumb, yellow level, pink other. Junctions: red L, orange T.
-  Shi-Tomasi corners: green (off by default). Metadata summary below.
-  - MinLength slider (default 20% of image long side, kept for the session): hides lines shorter than it and
-    junctions unless both their lines pass. Display filter only; corners unaffected.
-  - Tap a junction (or tag marker) -> pick / add / remove a global tag. Tags drawn as purple dots with name.
-    Same tag in several images = same physical point.
+  Images are auto-named `<scope>_<order>` (scope `global` for now; order = 1 + largest existing).
+- Outline screen (right after shutter): one unbroken swipe along the wireframe edge, start to end.
+  Band 40 dp each side of the finger. Lifting the finger ends the swipe and shows it straightened into pieces (yellow),
+  one per edge; Redo if the corners are wrong. Retake deletes the photo and returns to the camera (only right after
+  the shutter); Skip keeps it without an outline.
+- Detail screen (after OK, or from Captures): pinch zoom anchored at fingers, pan clamped to image.
+  1. "Finding edges..." while analysis runs, then up to 4 candidate paths in colors; tap one or cycle "Path n/N"; Use.
+  2. Edit: drag a point, or drag a line sideways (its corners slide along the neighbouring lines).
+     Tap a line: `<` / `>` jumps it to the next parallel candidate edge; `+ Point` splits it at the tapped spot.
+     Tap a point: `- Point` removes it (path keeps >= 2 points). Commit.
+  3. Tag: corners + ends shown as purple markers. Tap one -> pick an existing tag (previous image's tags listed first),
+     or New (blank = auto `P<n>`). Done gives every untagged corner a new auto tag. Same tag in several images = same point.
+  - "Edit path" / "Redraw" reopen a committed path or the swipe. "Lines" chip shows detected LSD lines >= 20% long side.
+- Captures screen: thumbnails with name + outline status. Long-press starts multi-select: tap toggles, Select All, Delete (confirmed).
 
-Pull captures: `adb pull /sdcard/Android/data/app.housethis/files/captures/`
+Pull latest capture (host, adb connected): `scripts/pull-latest.sh`
+-> `captures/<capture time>/` (`<id>.jpg`, `<id>.json`, `tags.json`) + symlink `captures/latest` to it.
+Earlier pulls stay; re-pulling the same capture refreshes its folder. Several devices: `ANDROID_SERIAL=<ip:port> scripts/pull-latest.sh`.
+Everything: `adb pull /sdcard/Android/data/app.housethis/files/captures/`
+
+## Debugging
+
+Re-run outline analysis on a pulled capture (repo-root `captures/`, gitignored) and write an overlay PNG
+(default `<capture-dir>/outline-<id>.png`)
+(band, candidate lines cyan plumb / pink other, paths green/red/blue/yellow).
+
+```
+./gradlew :shared:outlineDebug --args="captures/latest"                               # newest capture, stored stroke
+./gradlew :shared:outlineDebug --args="captures/latest - out.png 'x,y x,y ...' 300"   # stroke + radius, full-res px
+```
+Yellow dashed = straightened swipe.
+Env overrides: `OUTLINE_MAX_PATHS`, `OUTLINE_EDGE_OFFSET_PX`, `OUTLINE_BLUR_SIGMA`, `OUTLINE_SATURATION`, `OUTLINE_MAX_ANGLE_DEG`,
+`OUTLINE_PLUMB_BONUS`, `OUTLINE_CORNER_WEIGHT`.
 
 ## Capture data
 
@@ -63,7 +86,7 @@ Pull captures: `adb pull /sdcard/Android/data/app.housethis/files/captures/`
 
 Per capture in `captures/`:
 - `<id>.jpg`: untouched pixels. EXIF `UserComment` = compact JSON `ExifStamp` (motion + rotation + focal px), `Software` = `housethis`.
-- `<id>.json`: full `CaptureRecord` (schema `shared/.../capture/CaptureRecord.kt`, `schemaVersion` = 2; v1 files still load).
+- `<id>.json`: full `CaptureRecord` (schema `shared/.../capture/CaptureRecord.kt`, `schemaVersion` = 3; older files load, junction tags dropped).
 
 Key fields:
 - `motion.down`: unit vector toward earth, device frame (x right, y up in natural portrait, z out of screen).
@@ -73,17 +96,30 @@ Key fields:
 - `rotationDegrees`: clockwise device rotation from portrait at capture (0/90/180/270); maps device frame -> upright image.
 - `camera`: focal length mm, sensor size, active array, platform calibration `[fx, fy, cx, cy, s]` + distortion when reported.
 - `focalLengthPx`: estimate for the upright image; assumes image spans full sensor long side.
-- `name`: user display name; absent = default (id). Files are always named by id.
-- `junctionTags`: `[{tagId, x, y}]`, tag pinned at a junction position (full-res upright pixels), not an index.
-- `features`: lines (`x1,y1,x2,y2,width,logNfa`), corners, junctions (indices into `lines`).
+- `name`: auto `<scope>_<order>`; absent = shown as id. Files are always named by id.
+- `features`: lines (`x1,y1,x2,y2,width,logNfa`).
   Coordinates in full-res upright pixels; pixel (i, j) covers [i, i+1) x [j, j+1). Computed on a 1280 px downscale.
+- `outline`: `stroke` (swipe points) + `radiusPx` (band half-width), `candidates` (paths, best first; absent = not analyzed),
+  `lines` (candidate edges in the band: in-band extent, score, `plumb`), `committed` path, `analysisMs`.
+  Path = `vertices` `[{x, y, tagId?}]`: first/last = ends, rest = corners.
 
 ## Detection
 
 - Lines: LSD (von Gioi et al., IPOL 2012) with a-contrario NFA validation -> few false positives, no tuning per image.
   Simplified: no rectangle-improvement step; low-density regions refined by radius reduction. Min length 2% of long side.
-- Corners: Shi-Tomasi min-eigenvalue, sub-pixel peak, min-distance suppression.
-- Junctions: pairs of segments >= 25 deg apart whose lines meet within ~1% of image size of both. Closer to "room corner" than texture corners.
+- Outline (`OutlineAnalyzer`, on a 1280 px downscale, blur sigma 0.8):
+  - Swipe straightened (`StrokeStraightener`): Douglas-Peucker at 0.3 x band radius, short pieces collapsed,
+    turns under 25 deg removed. Each piece = one wireframe edge.
+  - Vertical VP: gravity + focal length, then RANSAC over pairs of long LSD lines within 4 deg of it (most inlier length
+    within 0.5 deg) + least squares. Gravity roll was off by 1.1 and 1.5 deg on real captures.
+  - Per piece: lines within 20 deg / one band radius of it, scored over the piece's span by evidence = max of
+    step (|gradient| on the line minus mean |gradient| 2 px to each side) and crease (valley/ridge: opposite gradients
+    on both sides), each with consistent polarity, saturated per sample at 6 x median gradient. Ramps (lamp falloff)
+    and lines beside an edge score 0; soft shadow boundaries score less than sharp geometric edges; a faint edge over the
+    whole piece beats a strong one over part of it. Plumb lines (through the VP, or within 1 deg) x2.
+  - Chain: beam search over per-piece candidates; corners = consecutive line intersections, cost grows with squared
+    distance from the swipe's corner. Up to 4 paths that differ by > 10 px over >= 10% of their length.
+  - JVM: ~300 ms on the 960x1280 samples.
 - JVM timing: ~160 ms per 1280x960 frame. Phone: expect a few hundred ms (runs off main thread after capture).
 
 ## Next steps (wireframe)

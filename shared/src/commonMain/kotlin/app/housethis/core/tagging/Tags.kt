@@ -20,9 +20,16 @@ data class TagLibrary(
     fun findByName(name: String, scope: String): Tag? =
         tags.firstOrNull { it.scope == scope && it.name.equals(name.trim(), ignoreCase = true) }
 
+    /** `P<n>`, n = 1 + largest n already used in [scope]. */
+    fun nextAutoName(scope: String): String {
+        val max = inScope(scope).mapNotNull { AUTO_NAME.find(it.name)?.groupValues?.get(1)?.toIntOrNull() }.maxOrNull() ?: 0
+        return "P${max + 1}"
+    }
+
     fun withTag(tag: Tag): TagLibrary = copy(tags = tags.filterNot { it.id == tag.id } + tag)
 
     companion object {
         const val SCHEMA_VERSION = 1
+        private val AUTO_NAME = Regex("^P(\\d+)$")
     }
 }

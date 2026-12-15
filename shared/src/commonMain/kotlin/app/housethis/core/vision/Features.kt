@@ -2,7 +2,6 @@ package app.housethis.core.vision
 
 import kotlinx.serialization.Serializable
 import kotlin.math.atan2
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sqrt
 
@@ -31,41 +30,15 @@ data class LineSegment(
 }
 
 @Serializable
-data class Corner(val x: Float, val y: Float, val score: Float) {
-    fun scaled(factor: Float) = copy(x = x * factor, y = y * factor)
-}
-
-enum class JunctionKind { L, T, X }
-
-@Serializable
-data class Junction(
-    val x: Float,
-    val y: Float,
-    val lineA: Int,
-    val lineB: Int,
-    val kind: JunctionKind,
-    val angleDeg: Float,
-) {
-    fun scaled(factor: Float) = copy(x = x * factor, y = y * factor)
-}
-
-@Serializable
 data class ImageFeatures(
     val width: Int,
     val height: Int,
     val lines: List<LineSegment>,
-    val corners: List<Corner>,
-    val junctions: List<Junction>,
     val elapsedMs: Long = 0,
 ) {
     val maxDimension: Int get() = max(width, height)
 
     fun linesAtLeast(minLength: Float): List<LineSegment> = lines.filter { it.length >= minLength }
-
-    /** Junctions whose two lines both reach [minLength]. */
-    fun junctionsAtLeast(minLength: Float): List<Junction> = junctions.filter {
-        (lines.getOrNull(it.lineA)?.length ?: 0f) >= minLength && (lines.getOrNull(it.lineB)?.length ?: 0f) >= minLength
-    }
 
     fun scaledTo(targetWidth: Int, targetHeight: Int): ImageFeatures {
         val factor = targetWidth.toFloat() / width
@@ -73,8 +46,6 @@ data class ImageFeatures(
             width = targetWidth,
             height = targetHeight,
             lines = lines.map { it.scaled(factor) },
-            corners = corners.map { it.scaled(factor) },
-            junctions = junctions.map { it.scaled(factor) },
         )
     }
 
@@ -82,6 +53,3 @@ data class ImageFeatures(
         const val DEFAULT_MIN_LENGTH_FRACTION = 0.2f
     }
 }
-
-fun List<Junction>.nearestTo(x: Float, y: Float, maxDistance: Float): Junction? =
-    filter { hypot(it.x - x, it.y - y) <= maxDistance }.minByOrNull { hypot(it.x - x, it.y - y) }

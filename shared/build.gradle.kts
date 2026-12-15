@@ -29,3 +29,11 @@ kotlin {
         }
     }
 }
+
+tasks.register<JavaExec>("outlineDebug") {
+    description = "Re-run outline analysis on a pulled capture: --args='<captures-dir> <id> [out.png] [stroke] [radius]'"
+    val main = kotlin.jvm().compilations.getByName("main")
+    classpath = files(main.output.allOutputs, main.runtimeDependencyFiles)
+    mainClass.set("app.housethis.core.debug.OutlineDebugKt")
+    workingDir = rootDir
+}

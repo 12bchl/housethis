@@ -34,7 +34,14 @@ class TagRepository(directory: File) {
     /** Returns the existing tag when [name] is already used in [scope]. */
     suspend fun obtain(name: String, scope: String): Tag = lock.withLock {
         _library.value.findByName(name, scope)?.let { return@withLock it }
-        val tag = Tag(id = UUID.randomUUID().toString(), name = name.trim(), scope = scope)
+        add(name.trim(), scope)
+    }
+
+    /** New tag named [TagLibrary.nextAutoName]. */
+    suspend fun createAuto(scope: String): Tag = lock.withLock { add(_library.value.nextAutoName(scope), scope) }
+
+    private suspend fun add(name: String, scope: String): Tag {
+        val tag = Tag(id = UUID.randomUUID().toString(), name = name, scope = scope)
         val updated = _library.value.withTag(tag)
         withContext(Dispatchers.IO) {
             val tmp = File(file.parentFile, "$FILE_NAME.tmp")
@@ -42,7 +49,7 @@ class TagRepository(directory: File) {
             if (!tmp.renameTo(file)) error("Could not write $file")
         }
         _library.value = updated
-        tag
+        return tag
     }
 
     companion object {

@@ -3,6 +3,9 @@ package app.housethis.capture
 import android.content.Context
 import app.housethis.core.capture.CaptureRecord
 import app.housethis.core.capture.HouseThisJson
+import app.housethis.core.capture.ImageNaming
+import app.housethis.core.outline.Outline
+import app.housethis.core.tagging.GLOBAL_SCOPE
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -25,7 +28,7 @@ class CaptureRepository(context: Context) {
     val records: StateFlow<List<CaptureRecord>> = _records.asStateFlow()
 
     private val writeLock = Mutex()
-    private val pendingNames = mutableMapOf<String, String>()
+    private val pendingOutlines = mutableMapOf<String, Outline>()
 
     fun newCaptureId(): String = "IMG_" + SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
 
@@ -42,9 +45,12 @@ class CaptureRepository(context: Context) {
         _records.value = loaded.sortedByDescending { it.capturedAtEpochMs }
     }
 
-    /** First write of a capture; picks up a name given before the record existed. */
+    fun record(id: String): CaptureRecord? = _records.value.firstOrNull { it.id == id }
+
+    /** First write of a capture: assigns the next `<scope>_<order>` name and picks up an outline drawn before the record existed. */
     suspend fun create(record: CaptureRecord) = writeLock.withLock {
-        write(pendingNames.remove(record.id)?.let(record::withName) ?: record)
+        val name = ImageNaming.next(_records.value.map { it.name }, GLOBAL_SCOPE)
+        write(record.copy(name = name, outline = pendingOutlines.remove(record.id) ?: record.outline))
     }
 
     /** Read-modify-write against the latest stored record, so concurrent edits (name, tags, features) don't clobber each other. */
@@ -53,17 +59,32 @@ class CaptureRepository(context: Context) {
         transform(current).also { write(it) }
     }
 
-    suspend fun setName(id: String, name: String) = writeLock.withLock {
+    /** New swipe replaces any previous outline (candidates and committed path). */
+    suspend fun setOutline(id: String, outline: Outline) = writeLock.withLock {
         val current = _records.value.firstOrNull { it.id == id }
-        if (current == null) pendingNames[id] = name else write(current.withName(name))
+        if (current == null) pendingOutlines[id] = outline else write(current.copy(outline = outline))
     }
 
-    suspend fun delete(record: CaptureRecord) = writeLock.withLock {
+    suspend fun delete(records: Collection<CaptureRecord>) = writeLock.withLock {
         withContext(Dispatchers.IO) {
-            imageFile(record).delete()
-            sidecarFile(record.id).delete()
+            for (record in records) {
+                imageFile(record).delete()
+                sidecarFile(record.id).delete()
+            }
         }
-        _records.update { list -> list.filterNot { it.id == record.id } }
+        val ids = records.map { it.id }.toSet()
+        _records.update { list -> list.filterNot { it.id in ids } }
+    }
+
+    /** Capture by id whether or not its record was written yet. */
+    suspend fun discard(id: String) = writeLock.withLock {
+        pendingOutlines.remove(id)
+        withContext(Dispatchers.IO) {
+            imageFile(id).delete()
+            sidecarFile(id).delete()
+            File(directory, "$id.json.tmp").delete()
+        }
+        _records.update { list -> list.filterNot { it.id == id } }
     }
 
     private suspend fun write(record: CaptureRecord) = withContext(Dispatchers.IO) {
