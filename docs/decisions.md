@@ -2,6 +2,11 @@
 
 Newest first. Each entry: what was decided, why, what was rejected. Superseded entries stay; mark them `Superseded by <date/title>`.
 
+## 2026-12-10: Project-local debug keystore
+
+- `androidApp` debug builds sign with repo-root `debug.keystore` (gitignored; copied from the host's Android Studio key) when present.
+- Why: container `$HOME` gets wiped -> new debug key -> phone rejects the update; uninstalling would delete captures + tags.
+
 ## 2026-12-10: Junction tags bind images
 
 - Global tag library in `captures/tags.json` (`TagLibrary`, `shared/.../tagging/Tags.kt`). `Tag.scope` defaults to `"global"`; reserved for future rooms/scopes.

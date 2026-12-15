@@ -37,6 +37,8 @@ Requires JDK 21 (exact: Gradle toolchain, no auto-download; Debian: `openjdk-21-
 adb install -r androidApp/build/outputs/apk/debug/androidApp-debug.apk
 ```
 
+Debug signing: `debug.keystore` in repo root (gitignored) if present, else `~/.android/debug.keystore`. Keep the repo copy: a different key -> `INSTALL_FAILED_UPDATE_INCOMPATIBLE`, and uninstalling wipes on-device captures.
+
 iOS framework targets only build on macOS (`./gradlew :shared:linkDebugFrameworkIosArm64`); skipped elsewhere.
 
 ## Android app

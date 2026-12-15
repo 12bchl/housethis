@@ -23,6 +23,13 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // Project-local key (gitignored) keeps the signature stable when the build machine's ~/.android is wiped.
+            rootProject.file("debug.keystore").takeIf { it.exists() }?.let { storeFile = it }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
